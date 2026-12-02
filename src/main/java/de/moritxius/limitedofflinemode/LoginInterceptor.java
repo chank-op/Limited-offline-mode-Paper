@@ -8,31 +8,46 @@ import org.bukkit.entity.Player;
 import org.bukkit.event.player.AsyncPlayerChatEvent;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
-import java.util.Collection;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.UUID;
+import java.util.logging.Level;
 
 /**
  * Per-connection Netty handler injected by LimitedOfflineModePaper via
- * Paper's ChannelInitializeListenerHolder.
+ * Paper's ChannelInitializeListenerHolder (or the Spigot fallback).
  *
- * <p>This class has been optimized to:</p>
- * <ul>
- *   <li>Cache reflection Method/Field objects statically (avoid repeated class hierarchy scans)</li>
- *   <li>Use cached simple class name strings for fast packet type matching</li>
- *   <li>Minimize object allocation in the hot chat path</li>
- * </ul>
+ * Login sequence:
+ *   C→S  ServerboundHelloPacket       (LoginStart)
+ *   S→C  ClientboundHelloPacket       (EncryptionRequest) ← we CANCEL for whitelisted players
+ *
+ * After cancelling we call Paper's own
+ * ServerLoginPacketListenerImpl#verifyLoginAndFinishConnectionSetup(GameProfile)
+ * with an offline profile.  That method fires AsyncPlayerPreLoginEvent,
+ * handles compression, and sends ClientboundLoginFinishedPacket (LoginSuccess)
+ * exactly as normal — we just skipped the Mojang auth step.
+ *
+ * Threading: handler methods run on the connection's Netty event loop. Server work is
+ * handed to {@link SchedulerCompat} — main thread on Paper/Spigot, global or player
+ * region on Folia. Reflection lookups are cached in static fields that are safe to
+ * share between threads (volatile, or published through a volatile init flag).
+ *
+ * Verified against Paper 26.1.2 (Mojang-mapped).
+ * Key fields/methods used:
+ *   Connection.packetListener                                          (private volatile)
+ *   ServerLoginPacketListenerImpl.authenticatedProfile                 (public)
+ *   ServerLoginPacketListenerImpl#verifyLoginAndFinishConnectionSetup  (private)
+ *   ServerLoginPacketListenerImpl#createOfflineProfile                 (protected)
  */
 public class LoginInterceptor extends ChannelDuplexHandler {
 
-    private static final String SIMPLE_NAME_HELLO      = "ServerboundHelloPacket";
-    private static final String SIMPLE_NAME_LOGIN_START = "LoginStart";
-    private static final String SIMPLE_NAME_CHAT        = "ServerboundChatPacket";
-    private static final String SIMPLE_NAME_CHAT_COMMAND = "ServerboundChatCommandPacket";
-    private static final String SIMPLE_NAME_ENCRYPT_REQ = "ClientboundHelloPacket";
+    private static final String SIMPLE_NAME_HELLO           = "ServerboundHelloPacket";
+    private static final String SIMPLE_NAME_LOGIN_START     = "LoginStart";
+    private static final String SIMPLE_NAME_CHAT            = "ServerboundChatPacket";
+    private static final String SIMPLE_NAME_ENCRYPT_REQ     = "ClientboundHelloPacket";
     private static final String SIMPLE_NAME_ENCRYPT_REQ_ALT = "EncryptionRequest";
 
     // ── Cached reflection objects ──────────────────────────────────────────
@@ -47,25 +62,29 @@ public class LoginInterceptor extends ChannelDuplexHandler {
     private static Field  cachedChatField  = null;
     private static volatile boolean chatReflectInit = false;
 
+    // Used by injectOfflineLogin. Volatile because Folia's global region may run on a
+    // different pool thread each tick; a racing duplicate lookup is harmless.
+
     /** Cached field for Connection.packetListener. */
-    private static Field cachedPacketListenerField = null;
+    private static volatile Field cachedPacketListenerField = null;
     private static volatile boolean packetListenerReflectInit = false;
 
     /** Cached method for createOfflineProfile. */
-    private static Method cachedCreateOfflineProfileMethod = null;
+    private static volatile Method cachedCreateOfflineProfileMethod = null;
 
     /** Cached method for verifyLoginAndFinishConnectionSetup. */
-    private static Method cachedVerifyLoginMethod = null;
+    private static volatile Method cachedVerifyLoginMethod = null;
 
     /** Cached field for authenticatedProfile. */
-    private static Field cachedAuthProfileField = null;
+    private static volatile Field cachedAuthProfileField = null;
 
     // ── Instance state ─────────────────────────────────────────────────────
 
     private final LimitedOfflineModePaper plugin;
     private String pendingUsername  = null;
     private String offlineUsername  = null;  // set once offline login succeeds
-    private boolean isOfflinePlayer = false;
+    // Written on the main/region thread by injectOfflineLogin, read on the Netty thread.
+    private volatile boolean isOfflinePlayer = false;
 
     LoginInterceptor(LimitedOfflineModePaper plugin) {
         this.plugin = plugin;
@@ -89,19 +108,17 @@ public class LoginInterceptor extends ChannelDuplexHandler {
 
         // ── Play phase: intercept chat before Paper checks profile key ────────
         if (isOfflinePlayer && offlineUsername != null) {
-            String cls = msg.getClass().getSimpleName();
-            // Match ServerboundChatPacket but NOT ServerboundChatCommandPacket
-            if (cls.equals(SIMPLE_NAME_CHAT) && !cls.equals(SIMPLE_NAME_CHAT_COMMAND)) {
+            // Exact match, so ServerboundChatCommandPacket / ChatAck / ChatSessionUpdate pass through
+            if (msg.getClass().getSimpleName().equals(SIMPLE_NAME_CHAT)) {
                 String message = extractChatMessage(msg);
                 if (message != null && !message.isBlank()) {
                     String username = offlineUsername;
-                    // Obtain the player reference on a safe thread, then delegate the
-                    // player-affecting work to the player's own region thread (Folia) or
-                    // execute directly on the current thread (non-Folia).
-                    LimitedOfflineModePaper.scheduleTask(plugin, () -> {
+                    // Look the player up on the main/global thread, then fire chat on the
+                    // thread that owns the player (its region thread on Folia).
+                    SchedulerCompat.runGlobal(plugin, () -> {
                         Player player = plugin.getServer().getPlayer(username);
                         if (player != null) {
-                            LimitedOfflineModePaper.scheduleOnEntity(plugin, player,
+                            SchedulerCompat.runForPlayer(plugin, player,
                                     () -> firePlayerChat(player, message));
                         }
                     });
@@ -127,10 +144,10 @@ public class LoginInterceptor extends ChannelDuplexHandler {
                 // Swallow EncryptionRequest — client must never receive it
                 promise.setSuccess();
 
-                // Must run on the global region thread — verifyLoginAndFinishConnectionSetup
-                // fires Bukkit events (ProfileWhitelistVerifyEvent, AsyncPlayerPreLoginEvent)
-                // which require a proper thread context.
-                LimitedOfflineModePaper.scheduleTask(plugin,
+                // Must run on the main thread (global region thread on Folia) —
+                // verifyLoginAndFinishConnectionSetup fires Bukkit events
+                // (ProfileWhitelistVerifyEvent, AsyncPlayerPreLoginEvent) that require it.
+                SchedulerCompat.runGlobal(plugin,
                         () -> injectOfflineLogin(ctx.channel(), username));
                 return;
             }
@@ -140,12 +157,17 @@ public class LoginInterceptor extends ChannelDuplexHandler {
 
     // ── Core: inject offline login via reflection ────────────────────────────
 
+    /**
+     * The EncryptionRequest is already swallowed when this runs, so on any failure the
+     * connection is closed — otherwise the client hangs on "Logging in…" until timeout.
+     */
     private void injectOfflineLogin(Channel channel, String username) {
         try {
             Object loginListener = resolveLoginListener(channel);
             if (loginListener == null) {
                 plugin.getLogger().severe("[LOM] Could not find ServerLoginPacketListenerImpl for "
-                        + username + " — player will be kicked. Check Paper version.");
+                        + username + " — disconnecting. Check Paper version.");
+                channel.close();
                 return;
             }
 
@@ -165,9 +187,11 @@ public class LoginInterceptor extends ChannelDuplexHandler {
                     + " (UUID: " + getProfileUUID(offlineProfile) + ")");
 
         } catch (Exception e) {
-            plugin.getLogger().severe("[LOM] Failed to inject offline login for "
-                    + username + ": " + e.getMessage());
-            e.printStackTrace();
+            Throwable cause = e instanceof InvocationTargetException && e.getCause() != null
+                    ? e.getCause() : e;
+            plugin.getLogger().log(Level.SEVERE, "[LOM] Failed to inject offline login for "
+                    + username + " — disconnecting: " + cause, cause);
+            channel.close();
         }
     }
 
@@ -182,8 +206,9 @@ public class LoginInterceptor extends ChannelDuplexHandler {
         if (connection == null) return null;
 
         // Try cached field first
-        if (packetListenerField() != null) {
-            Object listener = cachedPacketListenerField.get(connection);
+        Field listenerField = packetListenerField();
+        if (listenerField != null) {
+            Object listener = listenerField.get(connection);
             if (listener != null && listener.getClass().getSimpleName().contains("Login")) {
                 return listener;
             }
@@ -211,8 +236,9 @@ public class LoginInterceptor extends ChannelDuplexHandler {
                 if (!packetListenerReflectInit) {
                     try {
                         Class<?> connectionClass = Class.forName("net.minecraft.network.Connection");
-                        cachedPacketListenerField = connectionClass.getDeclaredField("packetListener");
-                        cachedPacketListenerField.setAccessible(true);
+                        Field field = connectionClass.getDeclaredField("packetListener");
+                        field.setAccessible(true);
+                        cachedPacketListenerField = field; // publish only once accessible
                     } catch (Exception ignored) {
                         // Will fall back to scanning
                     }
@@ -228,17 +254,18 @@ public class LoginInterceptor extends ChannelDuplexHandler {
      * generated the same way Paper generates it everywhere else.
      */
     private static Object createOfflineProfile(Object loginListener, String username) throws Exception {
-        if (cachedCreateOfflineProfileMethod == null) {
+        Method method = cachedCreateOfflineProfileMethod;
+        if (method == null) {
             try {
-                cachedCreateOfflineProfileMethod = loginListener.getClass()
-                        .getDeclaredMethod("createOfflineProfile", String.class);
-                cachedCreateOfflineProfileMethod.setAccessible(true);
+                method = loginListener.getClass().getDeclaredMethod("createOfflineProfile", String.class);
+                method.setAccessible(true);
+                cachedCreateOfflineProfileMethod = method; // publish only once accessible
             } catch (NoSuchMethodException ignored) {
                 // Will use fallback below
             }
         }
-        if (cachedCreateOfflineProfileMethod != null) {
-            return cachedCreateOfflineProfileMethod.invoke(loginListener, username);
+        if (method != null) {
+            return method.invoke(loginListener, username);
         }
         // Manual fallback
         UUID uuid = UUID.nameUUIDFromBytes(
@@ -247,30 +274,35 @@ public class LoginInterceptor extends ChannelDuplexHandler {
         return profileClass.getConstructor(UUID.class, String.class).newInstance(uuid, username);
     }
 
+    /** Throws if the field is missing — never report a login as injected when it wasn't. */
     private static void setAuthenticatedProfile(Object loginListener, Object profile) throws Exception {
-        if (cachedAuthProfileField == null) {
-            cachedAuthProfileField = findField(loginListener.getClass(), "authenticatedProfile");
-            if (cachedAuthProfileField != null) {
-                cachedAuthProfileField.setAccessible(true);
-            }
+        Field field = cachedAuthProfileField;
+        if (field == null) {
+            field = requireNonNullMember(findField(loginListener.getClass(), "authenticatedProfile"),
+                    "Field 'authenticatedProfile'", loginListener);
+            cachedAuthProfileField = field;
         }
-        if (cachedAuthProfileField != null) {
-            cachedAuthProfileField.set(loginListener, profile);
-        }
+        field.set(loginListener, profile);
     }
 
+    /** Throws if the method is missing — never report a login as injected when it wasn't. */
     private static void invokeVerifyLogin(Object loginListener, Object offlineProfile) throws Exception {
-        if (cachedVerifyLoginMethod == null) {
-            cachedVerifyLoginMethod = findMethod(loginListener.getClass(),
-                    "verifyLoginAndFinishConnectionSetup",
-                    Class.forName("com.mojang.authlib.GameProfile"));
-            if (cachedVerifyLoginMethod != null) {
-                cachedVerifyLoginMethod.setAccessible(true);
-            }
+        Method method = cachedVerifyLoginMethod;
+        if (method == null) {
+            method = requireNonNullMember(findMethod(loginListener.getClass(),
+                            "verifyLoginAndFinishConnectionSetup",
+                            Class.forName("com.mojang.authlib.GameProfile")),
+                    "Method 'verifyLoginAndFinishConnectionSetup'", loginListener);
+            cachedVerifyLoginMethod = method;
         }
-        if (cachedVerifyLoginMethod != null) {
-            cachedVerifyLoginMethod.invoke(loginListener, offlineProfile);
+        method.invoke(loginListener, offlineProfile);
+    }
+
+    private static <T> T requireNonNullMember(T member, String description, Object owner) {
+        if (member == null) {
+            throw new IllegalStateException(description + " not found in " + owner.getClass().getName());
         }
+        return member;
     }
 
     /** Searches up the class hierarchy for a field by name. */
@@ -302,14 +334,9 @@ public class LoginInterceptor extends ChannelDuplexHandler {
     /** Fires AsyncPlayerChatEvent for an offline player and broadcasts if not cancelled. */
     @SuppressWarnings("deprecation")
     private void firePlayerChat(Player player, String message) {
-        // Reuse a pre-sized HashSet to reduce allocation overhead
-        Collection<? extends Player> onlinePlayers = plugin.getServer().getOnlinePlayers();
-        Set<Player> recipients;
-        if (onlinePlayers instanceof Set) {
-            recipients = (Set<Player>) onlinePlayers;
-        } else {
-            recipients = new HashSet<>(onlinePlayers);
-        }
+        // Always a private copy: listeners may modify recipients, which must never touch
+        // the server's own online-player collection.
+        Set<Player> recipients = new HashSet<>(plugin.getServer().getOnlinePlayers());
         AsyncPlayerChatEvent event = new AsyncPlayerChatEvent(false, player, message, recipients);
         plugin.getServer().getPluginManager().callEvent(event);
         if (!event.isCancelled()) {
@@ -387,19 +414,15 @@ public class LoginInterceptor extends ChannelDuplexHandler {
                         } catch (NoSuchMethodException ignored) {}
                     }
                     if (cachedUsernameMethod == null) {
-                        // Fallback: find the first non-empty String field
+                        // Fallback: the first String field. Chosen by type, not by value — a
+                        // blank name in the first packet must not disable detection until restart.
                         Class<?> clazz = packet.getClass();
                         while (clazz != null && cachedUsernameField == null) {
                             for (Field f : clazz.getDeclaredFields()) {
                                 if (f.getType() == String.class) {
                                     f.setAccessible(true);
-                                    try {
-                                        Object val = f.get(packet);
-                                        if (val instanceof String s && !s.isBlank()) {
-                                            cachedUsernameField = f;
-                                            break;
-                                        }
-                                    } catch (Exception ignored) {}
+                                    cachedUsernameField = f;
+                                    break;
                                 }
                             }
                             clazz = clazz.getSuperclass();
@@ -431,10 +454,12 @@ public class LoginInterceptor extends ChannelDuplexHandler {
     }
 
     private static UUID getProfileUUID(Object profile) {
-        // Try getId() method first
-        try {
-            return (UUID) profile.getClass().getMethod("getId").invoke(profile);
-        } catch (Exception ignored) {}
+        // getId() on older authlib; id() once GameProfile became a record
+        for (String name : new String[]{"getId", "id"}) {
+            try {
+                return (UUID) profile.getClass().getMethod(name).invoke(profile);
+            } catch (Exception ignored) {}
+        }
         // Try direct field access
         try {
             Field f = profile.getClass().getDeclaredField("id");

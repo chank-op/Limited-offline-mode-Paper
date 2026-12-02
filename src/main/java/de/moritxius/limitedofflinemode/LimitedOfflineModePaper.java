@@ -8,8 +8,6 @@ import io.netty.channel.ChannelInitializer;
 import org.bstats.bukkit.Metrics;
 import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
-import org.bukkit.NamespacedKey;
-import org.bukkit.entity.Player;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
 import org.bukkit.plugin.java.JavaPlugin;
@@ -19,10 +17,12 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.lang.reflect.Field;
+import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
 public class LimitedOfflineModePaper extends JavaPlugin {
@@ -32,9 +32,11 @@ public class LimitedOfflineModePaper extends JavaPlugin {
     private static final String HANDLER_KEY    = "lom_login_interceptor";
     private static final String SERVER_HANDLER_KEY = "lom_server_init";
 
-    private final Set<String>         allowedUsers         = new HashSet<>();
-    private final Map<String, Set<String>> playerGroups    = new HashMap<>();
-    private final Set<String>         enabledGroups        = new HashSet<>();
+    // Read by isUserAllowed on Netty threads while /lomgroup and reload write them —
+    // on Folia from several region threads at once — so all must be concurrent.
+    private final Set<String>         allowedUsers         = ConcurrentHashMap.newKeySet();
+    private final Map<String, Set<String>> playerGroups    = new ConcurrentHashMap<>();
+    private final Set<String>         enabledGroups        = ConcurrentHashMap.newKeySet();
     private final List<Channel>       injectedServerChannels = new ArrayList<>();
 
     private boolean usePaperApi = false;
@@ -58,11 +60,8 @@ public class LimitedOfflineModePaper extends JavaPlugin {
         if (usePaperApi) {
             try {
                 Class<?> holder  = Class.forName("io.papermc.paper.network.ChannelInitializeListenerHolder");
-                Class<?> keyIf   = Class.forName("net.kyori.adventure.key.Key");
-                // Use getDeclaredMethod so Folia path is also cleaned up correctly
-                java.lang.reflect.Method remover = holder.getDeclaredMethod("removeListener", keyIf);
-                remover.setAccessible(true);
-                remover.invoke(null, new NamespacedKey(this, LISTENER_KEY));
+                Class<?> keyType = Class.forName("net.kyori.adventure.key.Key");
+                holder.getMethod("removeListener", keyType).invoke(null, adventureKey());
             } catch (Exception e) {
                 getLogger().warning("[LOM] Failed to remove Paper channel listener: " + e.getMessage());
             }
@@ -79,102 +78,27 @@ public class LimitedOfflineModePaper extends JavaPlugin {
     // ── Channel injection ─────────────────────────────────────────────────────
 
     private void setupChannelInjection() {
-        // ── Folia — use getDeclaredMethod (finds package‑private methods too) ──
-        if (isFoliaServer()) {
-            try {
-                setupPaperInjection(true);
-                getLogger().info("[LOM] Using Folia channel injection.");
-                return;
-            } catch (Exception e) {
-                getLogger().warning("[LOM] Folia injection failed, falling back: " + e.getMessage());
-            }
-        }
-
-        // ── Paper — public ChannelInitializeListenerHolder API ──
         if (isPaperServer()) {
             try {
-                setupPaperInjection(false);
+                setupPaperInjection();
                 usePaperApi = true;
                 getLogger().info("[LOM] Using Paper channel injection API.");
-                return;
             } catch (Exception e) {
-                getLogger().warning("[LOM] Paper injection failed, falling back to Spigot: " + e.getMessage());
+                Throwable cause = e.getCause() != null ? e.getCause() : e;
+                getLogger().warning("[LOM] Paper injection failed, falling back to Spigot: "
+                        + cause.getClass().getSimpleName() + ": " + cause.getMessage());
             }
         }
-
-        // ── Spigot / CraftBukkit — reflection-based ──
         if (!usePaperApi) {
             try {
                 setupSpigotInjection();
                 getLogger().info("[LOM] Using reflection-based channel injection (Spigot/CraftBukkit).");
             } catch (Exception e) {
                 getLogger().severe("[LOM] Failed to inject channel handler: " + e.getMessage());
+                getLogger().severe("[LOM] Plugin is INACTIVE — offline players will still be rejected by Mojang auth.");
                 e.printStackTrace();
             }
         }
-    }
-
-    /** Detects Folia — the regionised multithreading fork of Paper. */
-    public static boolean isFoliaServer() {
-        try {
-            Class.forName("io.papermc.paper.threadedregions.TickRegionScheduler");
-            return true;
-        } catch (ClassNotFoundException e) {
-            return false;
-        }
-    }
-
-    /**
-     * Safely schedules a task on the "main" or global region thread.
-     * <p>On Folia {@code Bukkit.getScheduler().runTask()} throws
-     * {@code UnsupportedOperationException}, so we use
-     * {@code Bukkit.getGlobalRegionScheduler().run()} instead.
-     * On Spigot/CraftBukkit we fall back to the legacy scheduler.</p>
-     */
-    public static void scheduleTask(JavaPlugin plugin, Runnable task) {
-        if (isFoliaServer()) {
-            try {
-                // GlobalRegionScheduler#run(Plugin, Consumer<ScheduledTask>)
-                Object globalScheduler = Bukkit.class.getMethod("getGlobalRegionScheduler").invoke(null);
-                globalScheduler.getClass().getMethod("run",
-                                org.bukkit.plugin.Plugin.class,
-                                java.util.function.Consumer.class)
-                        .invoke(globalScheduler, plugin,
-                                (java.util.function.Consumer<Object>) scheduledTask -> task.run());
-                return;
-            } catch (Exception ignored) {
-                // fall through to BukkitScheduler
-            }
-        }
-        plugin.getServer().getScheduler().runTask(plugin, task);
-    }
-
-    /**
-     * Schedules a task on the player's owning region thread (Folia) or runs it
-     * directly on the current thread (non-Folia, assumed to be main/server thread).
-     * <p>This is the correct way to interact with a Player on Folia — using
-     * {@link #scheduleTask(JavaPlugin, Runnable)} (which uses GlobalRegionScheduler)
-     * for per-player operations violates thread-context rules.</p>
-     */
-    public static void scheduleOnEntity(JavaPlugin plugin, Player player, Runnable task) {
-        if (isFoliaServer()) {
-            try {
-                // Player#getScheduler() returns EntityScheduler
-                // EntityScheduler#run(Plugin, Consumer<? super ScheduledTask>, @Nullable Runnable retired)
-                Object entityScheduler = Player.class.getMethod("getScheduler").invoke(player);
-                java.util.function.Consumer<Object> consumer = scheduledTask -> task.run();
-                entityScheduler.getClass()
-                        .getMethod("run",
-                                org.bukkit.plugin.Plugin.class,
-                                java.util.function.Consumer.class,
-                                Runnable.class)
-                        .invoke(entityScheduler, plugin, consumer, null);
-                return;
-            } catch (Exception ignored) {
-                // fall through — run directly as best-effort
-            }
-        }
-        task.run();
     }
 
     private boolean isPaperServer() {
@@ -187,50 +111,56 @@ public class LimitedOfflineModePaper extends JavaPlugin {
     }
 
     /**
-     * Registers our channel listener via {@code ChannelInitializeListenerHolder}.
-     *
-     * @param useDeclaredMethod if {@code true} uses {@code getDeclaredMethod}+{@code setAccessible}
-     *                          (needed on Folia where the method may be package‑private);
-     *                          otherwise uses the standard public-only {@code getMethod}.
+     * Paper's signature is {@code addListener(net.kyori.adventure.key.Key,
+     * io.papermc.paper.network.ChannelInitializeListener)} — neither type is in the
+     * public paper-api, so the key is built and the listener proxied reflectively.
      */
-    private void setupPaperInjection(boolean useDeclaredMethod) throws Exception {
-        Class<?> holder     = Class.forName("io.papermc.paper.network.ChannelInitializeListenerHolder");
-        Class<?> listenerIf = Class.forName("io.papermc.paper.network.ChannelInitializeListener");
-        // The addListener method signature uses net.kyori.adventure.key.Key, NOT NamespacedKey!
-        Class<?> keyIf      = Class.forName("net.kyori.adventure.key.Key");
-        NamespacedKey key   = new NamespacedKey(this, LISTENER_KEY);
+    private void setupPaperInjection() throws Exception {
+        Class<?> holder       = Class.forName("io.papermc.paper.network.ChannelInitializeListenerHolder");
+        Class<?> keyType      = Class.forName("net.kyori.adventure.key.Key");
+        Class<?> listenerType = Class.forName("io.papermc.paper.network.ChannelInitializeListener");
 
-        Object listener = java.lang.reflect.Proxy.newProxyInstance(
-                getClass().getClassLoader(),
-                new Class<?>[]{listenerIf},
-                (proxy, method, args) -> {
-                    if (method.getDeclaringClass() == Object.class) {
-                        return method.invoke(this, args);
+        Object listener = Proxy.newProxyInstance(
+                listenerType.getClassLoader(),
+                new Class<?>[]{listenerType},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "afterInitChannel" -> {
+                        attachInterceptor((Channel) args[0]);
+                        yield null;
                     }
-                    Channel ch = (Channel) args[0];
-                    ch.pipeline().addBefore("packet_handler", HANDLER_KEY, new LoginInterceptor(this));
-                    return null;
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    case "equals"   -> proxy == args[0];
+                    case "toString" -> "LOM-ChannelInitializeListener";
+                    default         -> null;
                 });
 
-        java.lang.reflect.Method addListener;
-        if (useDeclaredMethod) {
-            // Folia path — the method may be non‑public
-            addListener = holder.getDeclaredMethod("addListener", keyIf, listenerIf);
-            addListener.setAccessible(true);
-        } else {
-            addListener = holder.getMethod("addListener", keyIf, listenerIf);
+        holder.getMethod("addListener", keyType, listenerType)
+              .invoke(null, adventureKey(), listener);
+    }
+
+    /** Builds {@code Key.key("limitedofflinemode", LISTENER_KEY)} without a compile-time adventure dep. */
+    private Object adventureKey() throws Exception {
+        Class<?> keyType = Class.forName("net.kyori.adventure.key.Key");
+        return keyType.getMethod("key", String.class, String.class)
+                      .invoke(null, getName().toLowerCase(Locale.ROOT), LISTENER_KEY);
+    }
+
+    /** Adds the login interceptor ahead of Minecraft's own packet handler, once. */
+    private void attachInterceptor(Channel ch) {
+        if (ch.pipeline().get("packet_handler") == null || ch.pipeline().get(HANDLER_KEY) != null) {
+            return;
         }
-        addListener.invoke(null, key, listener);
+        ch.pipeline().addBefore("packet_handler", HANDLER_KEY, new LoginInterceptor(this));
     }
 
     private void setupSpigotInjection() throws Exception {
         Object craftServer    = Bukkit.getServer();
         Object minecraftServer = craftServer.getClass().getMethod("getServer").invoke(craftServer);
 
-        Object serverConnection = findFieldFlexible(minecraftServer, "ServerConnection",
-                "serverConnection", "connection", "listeningChannels");
+        Object serverConnection = findServerConnection(minecraftServer);
         if (serverConnection == null) {
-            throw new IllegalStateException("Cannot find ServerConnection on MinecraftServer");
+            throw new IllegalStateException("Cannot find ServerConnection/ServerConnectionListener on "
+                    + minecraftServer.getClass().getName());
         }
 
         List<ChannelFuture> futures = findChannelFutures(serverConnection);
@@ -238,8 +168,18 @@ public class LimitedOfflineModePaper extends JavaPlugin {
             throw new IllegalStateException("Cannot find ChannelFuture list in ServerConnection");
         }
 
-        LimitedOfflineModePaper plugin = this;
-        ChannelInboundHandlerAdapter serverHandler = new ChannelInboundHandlerAdapter() {
+        // A fresh handler per bind future — ChannelInboundHandlerAdapter is not @Sharable,
+        // and the server binds separate channels for IPv4/IPv6.
+        for (ChannelFuture future : futures) {
+            Channel serverChannel = future.channel();
+            serverChannel.pipeline().addFirst(SERVER_HANDLER_KEY, newServerHandler());
+            injectedServerChannels.add(serverChannel);
+        }
+    }
+
+    /** Accepts each incoming child channel and queues the interceptor onto it. */
+    private ChannelInboundHandlerAdapter newServerHandler() {
+        return new ChannelInboundHandlerAdapter() {
             @Override
             public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
                 if (msg instanceof Channel playerChannel) {
@@ -248,11 +188,7 @@ public class LimitedOfflineModePaper extends JavaPlugin {
                         protected void initChannel(Channel ch) {
                             // Defer until after Minecraft's own ChannelInitializer sets up packet_handler
                             ch.eventLoop().execute(() -> {
-                                if (ch.isActive()
-                                        && ch.pipeline().get("packet_handler") != null
-                                        && ch.pipeline().get(HANDLER_KEY) == null) {
-                                    ch.pipeline().addBefore("packet_handler", HANDLER_KEY, new LoginInterceptor(plugin));
-                                }
+                                if (ch.isActive()) attachInterceptor(ch);
                             });
                         }
                     });
@@ -260,55 +196,31 @@ public class LimitedOfflineModePaper extends JavaPlugin {
                 super.channelRead(ctx, msg);
             }
         };
-
-        for (ChannelFuture future : futures) {
-            Channel serverChannel = future.channel();
-            serverChannel.pipeline().addFirst(SERVER_HANDLER_KEY, serverHandler);
-            injectedServerChannels.add(serverChannel);
-        }
     }
 
     // ── Reflection helpers for Spigot injection ───────────────────────────────
 
-    /** Tries multiple strategies to locate a field on {@code obj}.
-     *  <ol>
-     *   <li>By type simple name (e.g. {@code "ServerConnection"})
-     *   <li>By exact field name ({@code fieldNames} in priority order)
-     *   <li>Scan all fields for one whose type simple name contains {@code typeName}
-     *  </ol> */
-    private static Object findFieldFlexible(Object obj, String typeName, String... fieldNames) {
-        // 1) Exact type match (original behaviour)
-        Class<?> clazz = obj.getClass();
+    /**
+     * Mojang-mapped builds call this {@code ServerConnectionListener} (field {@code connection});
+     * older Spigot/obfuscated builds call it {@code ServerConnection}. Try the accessor first,
+     * then any field whose type name starts with "ServerConnection".
+     */
+    private static Object findServerConnection(Object minecraftServer) {
+        for (String accessor : new String[]{"getConnection", "connection", "getServerConnection"}) {
+            try {
+                Object val = minecraftServer.getClass().getMethod(accessor).invoke(minecraftServer);
+                if (val != null && val.getClass().getSimpleName().startsWith("ServerConnection")) return val;
+            } catch (Exception ignored) {}
+        }
+        Class<?> clazz = minecraftServer.getClass();
         while (clazz != null) {
             for (Field f : clazz.getDeclaredFields()) {
-                if (f.getType().getSimpleName().equals(typeName)) {
+                if (f.getType().getSimpleName().startsWith("ServerConnection")) {
                     f.setAccessible(true);
-                    try { return f.get(obj); } catch (Exception ignored) {}
-                }
-            }
-            clazz = clazz.getSuperclass();
-        }
-
-        // 2) By field name
-        clazz = obj.getClass();
-        while (clazz != null) {
-            for (String name : fieldNames) {
-                try {
-                    Field f = clazz.getDeclaredField(name);
-                    f.setAccessible(true);
-                    return f.get(obj);
-                } catch (NoSuchFieldException | IllegalAccessException ignored) {}
-            }
-            clazz = clazz.getSuperclass();
-        }
-
-        // 3) Fuzzy type name (contains)
-        clazz = obj.getClass();
-        while (clazz != null) {
-            for (Field f : clazz.getDeclaredFields()) {
-                if (f.getType().getSimpleName().contains(typeName)) {
-                    f.setAccessible(true);
-                    try { return f.get(obj); } catch (Exception ignored) {}
+                    try {
+                        Object val = f.get(minecraftServer);
+                        if (val != null) return val;
+                    } catch (Exception ignored) {}
                 }
             }
             clazz = clazz.getSuperclass();
@@ -394,7 +306,7 @@ public class LimitedOfflineModePaper extends JavaPlugin {
                 boolean enabled = Boolean.parseBoolean(parts[1].trim());
                 Set<String> members = Arrays.stream(parts[2].split(","))
                         .map(this::normalize).filter(s -> !s.isEmpty())
-                        .collect(Collectors.toCollection(HashSet::new));
+                        .collect(Collectors.toCollection(ConcurrentHashMap::newKeySet));
                 playerGroups.put(name, members);
                 if (enabled) enabledGroups.add(name);
             });
@@ -446,7 +358,7 @@ public class LimitedOfflineModePaper extends JavaPlugin {
                         .map(this::normalize).filter(s -> !s.isEmpty())
                         .collect(Collectors.toCollection(HashSet::new));
                 if (groupName.isEmpty() || players.isEmpty()) { sender.sendMessage("Invalid group or player list."); return true; }
-                playerGroups.computeIfAbsent(groupName, k -> new HashSet<>()).addAll(players);
+                playerGroups.computeIfAbsent(groupName, k -> ConcurrentHashMap.newKeySet()).addAll(players);
                 savePlayerGroups();
                 sender.sendMessage("Group '" + groupName + "' updated with " + players.size() + " player(s).");
             }
