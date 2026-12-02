@@ -22,6 +22,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
 public class LimitedOfflineModePaper extends JavaPlugin {
@@ -31,9 +32,11 @@ public class LimitedOfflineModePaper extends JavaPlugin {
     private static final String HANDLER_KEY    = "lom_login_interceptor";
     private static final String SERVER_HANDLER_KEY = "lom_server_init";
 
-    private final Set<String>         allowedUsers         = new HashSet<>();
-    private final Map<String, Set<String>> playerGroups    = new HashMap<>();
-    private final Set<String>         enabledGroups        = new HashSet<>();
+    // Read by isUserAllowed on Netty threads while /lomgroup and reload write them —
+    // on Folia from several region threads at once — so all must be concurrent.
+    private final Set<String>         allowedUsers         = ConcurrentHashMap.newKeySet();
+    private final Map<String, Set<String>> playerGroups    = new ConcurrentHashMap<>();
+    private final Set<String>         enabledGroups        = ConcurrentHashMap.newKeySet();
     private final List<Channel>       injectedServerChannels = new ArrayList<>();
 
     private boolean usePaperApi = false;
@@ -303,7 +306,7 @@ public class LimitedOfflineModePaper extends JavaPlugin {
                 boolean enabled = Boolean.parseBoolean(parts[1].trim());
                 Set<String> members = Arrays.stream(parts[2].split(","))
                         .map(this::normalize).filter(s -> !s.isEmpty())
-                        .collect(Collectors.toCollection(HashSet::new));
+                        .collect(Collectors.toCollection(ConcurrentHashMap::newKeySet));
                 playerGroups.put(name, members);
                 if (enabled) enabledGroups.add(name);
             });
@@ -355,7 +358,7 @@ public class LimitedOfflineModePaper extends JavaPlugin {
                         .map(this::normalize).filter(s -> !s.isEmpty())
                         .collect(Collectors.toCollection(HashSet::new));
                 if (groupName.isEmpty() || players.isEmpty()) { sender.sendMessage("Invalid group or player list."); return true; }
-                playerGroups.computeIfAbsent(groupName, k -> new HashSet<>()).addAll(players);
+                playerGroups.computeIfAbsent(groupName, k -> ConcurrentHashMap.newKeySet()).addAll(players);
                 savePlayerGroups();
                 sender.sendMessage("Group '" + groupName + "' updated with " + players.size() + " player(s).");
             }
